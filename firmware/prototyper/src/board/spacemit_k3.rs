@@ -3,7 +3,7 @@
 //! [OpenSBI platform setup](https://github.com/riscv-software-src/opensbi/blob/157b2a429811111a83b1c9c38bd5a0355c38fceb/platform/generic/spacemit/k3.c)
 //! and [HSM driver](https://github.com/riscv-software-src/opensbi/blob/157b2a429811111a83b1c9c38bd5a0355c38fceb/lib/utils/hsm/fdt_hsm_spacemit.c).
 
-use super::{Board, BootStage, VendorDevices};
+use super::{Board, BootStage, RpmiControllerPolicy, VendorDevices};
 use crate::driver::cci::Cci550;
 use alloc::boxed::Box;
 use runtime::{
@@ -19,6 +19,7 @@ use runtime::{
 
 // Four clusters, each with four harts. C2 and C3 use non-contiguous banks.
 const RESET_VECTOR: [usize; 4] = [0x1b0, 0x2b0, 0x3e8, 0x260];
+const REPORTED_RESOURCE_DENY_ALIGNMENT: usize = 4096;
 const CLUSTER_IDLE: [usize; 16] = [
     0x120, 0x0e4, 0x150, 0x154, 0x314, 0x318, 0x31c, 0x320, 0x350, 0x354, 0x358, 0x35c, 0x21c,
     0x220, 0x224, 0x228,
@@ -58,6 +59,16 @@ impl Board for SpacemitK3 {
         wake.keep_powered(HartId::current().raw())?;
         wakeup::init(Box::new(wake))?;
         Ok(None)
+    }
+
+    fn rpmi_controller_policy(
+        &self,
+        _node: runtime::boot::FdtNode<'_, '_>,
+    ) -> Result<RpmiControllerPolicy> {
+        Ok(RpmiControllerPolicy {
+            reported_resource_deny_alignment: REPORTED_RESOURCE_DENY_ALIGNMENT,
+            ..RpmiControllerPolicy::default()
+        })
     }
 }
 

@@ -10,6 +10,8 @@ mod image;
 pub(crate) mod stack;
 mod supervisor;
 
-pub use context::{BootConfig, BootInfo, ColdbootHandoff, NextStageSource, NextStageTarget};
+pub use context::{
+    BootConfig, BootInfo, ColdbootHandoff, NextStageSource, NextStageTarget, ReportedResources,
+};
 pub(crate) use entry::reset_hart_entry;
 pub use image::EmbeddedImage;

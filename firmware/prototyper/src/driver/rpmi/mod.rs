@@ -1,15 +1,16 @@
-//! RPMI Base validation and shared request bus for service-group clients.
+//! Shared RPMI client and service-group binding.
 
+mod fdt;
 mod shmem;
 
-use alloc::{format, string::String, sync::Arc, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use rpmi::{base, service_group, status::Status};
 use runtime::{
     Error, Result,
-    boot::{ColdbootHandoff, DeviceTreeView, FdtNode},
+    boot::{ColdbootHandoff, DeviceTreeView},
 };
 
-use crate::devicetree::{find_unique, is_compatible, phandle, property_rows};
+use crate::board::Board;
 
 /// Transport-independent channel for synchronous RPMI normal requests.
 pub(crate) trait MessageChannel: Send + Sync {
@@ -34,66 +35,39 @@ pub(crate) trait MessageChannel: Send + Sync {
 /// Shared M-mode RPMI client initialized over a discovered transport.
 pub(crate) struct RpmiBus {
     channel: Arc<dyn MessageChannel>,
-    fdt_controller: Option<u32>,
+    controller: u32,
+    fast_channel_notification: crate::board::RpmiFastChannelNotification,
+    reported_resource_deny_alignment: usize,
 }
 
-/// Discovers the platform's M-mode RPMI transport and validates its Base service group.
+/// Discovers M-mode transports, protects their resources, and probes each Base group.
 pub(crate) fn init(
     fdt: &DeviceTreeView<'_>,
     handoff: &mut ColdbootHandoff,
-) -> Result<Option<Arc<RpmiBus>>> {
-    let Some(discovered) = shmem::discover(fdt)? else {
-        return Ok(None);
-    };
-    let bus = RpmiBus {
-        channel: discovered.channel,
-        fdt_controller: Some(discovered.controller),
-    };
-    bus.check_base()?;
-    let hidden_nodes = hidden_fdt_nodes(fdt, discovered.controller)?;
-
-    for range in discovered.pmp_ranges.into_iter().flatten() {
-        handoff.deny_pmp(range);
-    }
-    for path in hidden_nodes {
-        handoff.hide_fdt_node(path);
-    }
-
-    info!(
-        "RPMI: M-mode endpoint initialized ({} response words)",
-        bus.response_words()
-    );
-    Ok(Some(Arc::new(bus)))
+    board: &dyn Board,
+) -> Result<Vec<Arc<RpmiBus>>> {
+    fdt::init(fdt, handoff, board)
 }
 
 impl RpmiBus {
-    /// Finds the enabled FDT service node bound to this controller and `group`.
-    pub(crate) fn find_service_node<'view, 'tree>(
-        &self,
-        fdt: &'view DeviceTreeView<'tree>,
+    /// Binds the unique compatible service node to this transport and probes its group.
+    pub(crate) fn bind_group(
+        self: &Arc<Self>,
+        fdt: &DeviceTreeView<'_>,
         compatible: &str,
         group: u16,
-    ) -> Result<Option<FdtNode<'view, 'tree>>> {
-        let Some(controller) = self.fdt_controller else {
+    ) -> Result<Option<RpmiGroup>> {
+        if fdt::find_service_node(fdt, compatible, self.controller, group)?.is_none() {
+            return Ok(None);
+        }
+        let Some(version) = self.probe_group(group)? else {
             return Ok(None);
         };
-        find_unique(fdt, |node, _| {
-            if !is_compatible(node, &[compatible]) {
-                return Ok(None);
-            }
-            let property = node.property("mboxes").ok_or(Error::InvalidParam)?;
-            let mut rows = property_rows::<2>(property.value).ok_or(Error::InvalidParam)?;
-            match (rows.next(), rows.next()) {
-                (Some([id, service_group]), None) if id == controller => {
-                    if service_group != u32::from(group) {
-                        return Err(Error::InvalidParam);
-                    }
-                    Ok(Some(node))
-                }
-                (Some(_), None) => Ok(None),
-                _ => Err(Error::InvalidParam),
-            }
-        })
+        Ok(Some(RpmiGroup {
+            bus: self.clone(),
+            id: group,
+            version,
+        }))
     }
 
     /// Probes `group` and returns its version when supported.
@@ -184,27 +158,57 @@ impl RpmiBus {
     }
 }
 
-pub(crate) const fn version_major(version: u32) -> u16 {
-    (version >> 16) as u16
+/// A service group already associated with an RPMI transport and version.
+pub(crate) struct RpmiGroup {
+    bus: Arc<RpmiBus>,
+    id: u16,
+    version: u32,
 }
 
-fn hidden_fdt_nodes(fdt: &DeviceTreeView<'_>, controller: u32) -> Result<Vec<String>> {
-    let mut paths = Vec::new();
-    fdt.try_for_each_enabled_node(|node, _, path| {
-        let linked = node
-            .property("mboxes")
-            .and_then(|prop| property_rows::<2>(prop.value))
-            .and_then(|mut rows| {
-                let first = rows.next()?;
-                rows.next().is_none().then_some(first)
-            })
-            .is_some_and(|[id, _]| id == controller);
-        if phandle(node) == Some(controller) || linked {
-            paths.push(format!("/{}", path[1..].join("/")));
-        }
-        Ok(())
-    })?;
-    Ok(paths)
+impl RpmiGroup {
+    pub(crate) const fn version(&self) -> u32 {
+        self.version
+    }
+
+    pub(crate) fn notify(&self) -> Result<()> {
+        self.bus.notify()
+    }
+
+    pub(crate) fn response_words(&self) -> usize {
+        self.bus.response_words()
+    }
+
+    pub(crate) fn fast_channel_notification(&self) -> crate::board::RpmiFastChannelNotification {
+        self.bus.fast_channel_notification
+    }
+
+    pub(crate) fn reported_resource_deny_alignment(&self) -> usize {
+        self.bus.reported_resource_deny_alignment
+    }
+
+    /// Sends a normal request and retains the RPMI status word in the response.
+    #[allow(dead_code)]
+    pub(crate) fn exchange(
+        &self,
+        service: u8,
+        request: &[u32],
+        response: &mut [u32],
+    ) -> Result<usize> {
+        self.bus.exchange(self.id, service, request, response)
+    }
+
+    pub(crate) fn exchange_data<'a>(
+        &self,
+        service: u8,
+        request: &[u32],
+        response: &'a mut [u32],
+    ) -> Result<&'a [u32]> {
+        self.bus.exchange_data(self.id, service, request, response)
+    }
+}
+
+pub(crate) const fn version_major(version: u32) -> u16 {
+    (version >> 16) as u16
 }
 
 fn response_data(response: &[u32]) -> Result<&[u32]> {

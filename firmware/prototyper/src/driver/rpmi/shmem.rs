@@ -1,4 +1,4 @@
-//! Device-tree binding and concurrent shared-memory queue transport for RPMI.
+//! Concurrent shared-memory queue transport for RPMI.
 
 use alloc::{boxed::Box, sync::Arc, vec};
 use core::hint::spin_loop;
@@ -8,19 +8,14 @@ use rpmi::{
 };
 use runtime::{
     Error, Result,
-    boot::DeviceTreeView,
     memory::{MmioRegion, PhysAddrRange, RegRange, Shmem, io_barrier},
     sync::SpinLock,
     timer,
 };
 
-use super::MessageChannel;
-use crate::{
-    devicetree::{find_unique, is_compatible, phandle, u32_property},
-    harts,
-};
+use super::{MessageChannel, fdt::MailboxConfig};
+use crate::harts;
 
-const COMPATIBLE: &str = "riscv,rpmi-shmem-mbox";
 const REQUEST_TIMEOUT_US: u64 = 20_000;
 const HEADER_WORDS: usize = message::HEADER_SIZE_BYTES / shmem::WORD_SIZE_BYTES;
 
@@ -31,41 +26,27 @@ const TOKEN_BLOCK_COUNT: usize = TOKEN_COUNT / TOKENS_PER_BLOCK;
 const TOKEN_SUMMARY_WORDS: usize = TOKEN_BLOCK_COUNT / u64::BITS as usize;
 
 pub(super) struct DiscoveredChannel {
-    pub(super) controller: u32,
     pub(super) channel: Arc<dyn MessageChannel>,
     pub(super) pmp_ranges: [Option<PhysAddrRange>; 5],
 }
 
-/// Discovers the FDT shared-memory RPMI mailbox and acquires its queues and doorbell.
-pub(super) fn discover(fdt: &DeviceTreeView<'_>) -> Result<Option<DiscoveredChannel>> {
-    let Some(node) = find_unique(fdt, |node, _| {
-        Ok(is_compatible(node, &[COMPATIBLE]).then_some(node))
-    })?
-    else {
-        return Ok(None);
-    };
-
-    let controller = phandle(node).ok_or(Error::InvalidParam)?;
-    if u32_property(node, "#mbox-cells") != Some(1) {
-        return Err(Error::InvalidParam);
-    }
-
-    let slot_size =
-        usize::try_from(u32_property(node, "riscv,slot-size").ok_or(Error::InvalidParam)?)
-            .map_err(|_| Error::InvalidParam)?;
+/// Constructs the shared-memory channel from platform-resolved mailbox resources.
+pub(super) fn init(config: MailboxConfig) -> Result<DiscoveredChannel> {
+    let MailboxConfig {
+        slot_size,
+        request: a2p_req,
+        acknowledgement: p2a_ack,
+        platform_request: p2a_req,
+        application_acknowledgement: a2p_ack,
+        doorbell: doorbell_spec,
+    } = config;
     if slot_size < shmem::MIN_SLOT_SIZE_BYTES || !slot_size.is_power_of_two() {
         return Err(Error::InvalidParam);
     }
-
-    let a2p_req = fdt
-        .reg_by_name(node, "a2p-req")?
-        .ok_or(Error::InvalidParam)?;
-    let p2a_ack = fdt
-        .reg_by_name(node, "p2a-ack")?
-        .ok_or(Error::InvalidParam)?;
-    let p2a_req = fdt.reg_by_name(node, "p2a-req")?;
-    let a2p_ack = fdt.reg_by_name(node, "a2p-ack")?;
-    if p2a_req.is_some() != a2p_ack.is_some() {
+    if doorbell_spec.is_some_and(|(registers, _)| {
+        !registers.start().is_aligned_to(shmem::WORD_SIZE_BYTES)
+            || registers.size() < shmem::WORD_SIZE_BYTES
+    }) {
         return Err(Error::InvalidParam);
     }
 
@@ -73,30 +54,19 @@ pub(super) fn discover(fdt: &DeviceTreeView<'_>) -> Result<Option<DiscoveredChan
     let ack_slots = queue_message_slots(p2a_ack.as_range(), slot_size)?;
     let timeout_ticks = timeout_ticks(harts::timebase_frequency_hz().ok_or(Error::InvalidState)?)?;
 
-    let doorbell_spec = if let Some(reg) = fdt.reg_by_name(node, "a2p-doorbell")? {
-        if !reg.start().is_aligned_to(shmem::WORD_SIZE_BYTES) || reg.size() < shmem::WORD_SIZE_BYTES
-        {
-            return Err(Error::InvalidParam);
-        }
-        let value = u32_property(node, "riscv,a2p-doorbell-value").unwrap_or(1);
-        Some((reg, value))
-    } else {
-        None
-    };
-
     // Trusts the platform to reset the shared queues and invalidate stale
     // transactions across firmware restarts.
     let doorbell = match doorbell_spec {
         Some((reg, value)) => Some((MmioRegion::acquire(reg)?, value)),
         None => None,
     };
-    let request = Shmem::acquire(a2p_req.as_range())?;
-    let ack = Shmem::acquire(p2a_ack.as_range())?;
+    let request = Shmem::acquire(a2p_req)?;
+    let ack = Shmem::acquire(p2a_ack)?;
     if let Some(reg) = p2a_req {
-        let _ = Shmem::acquire(reg.as_range())?;
+        let _ = Shmem::acquire(reg)?;
     }
     if let Some(reg) = a2p_ack {
-        let _ = Shmem::acquire(reg.as_range())?;
+        let _ = Shmem::acquire(reg)?;
     }
 
     let pmp_ranges = [
@@ -109,8 +79,7 @@ pub(super) fn discover(fdt: &DeviceTreeView<'_>) -> Result<Option<DiscoveredChan
 
     let response_words =
         (slot_size - message::HEADER_SIZE_BYTES).min(u16::MAX as usize) / shmem::WORD_SIZE_BYTES;
-    Ok(Some(DiscoveredChannel {
-        controller,
+    Ok(DiscoveredChannel {
         channel: Arc::new(ShmemMailbox {
             request,
             ack,
@@ -125,7 +94,7 @@ pub(super) fn discover(fdt: &DeviceTreeView<'_>) -> Result<Option<DiscoveredChan
             tokens: SpinLock::new(TokenTable::new()),
         }),
         pmp_ranges,
-    }))
+    })
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

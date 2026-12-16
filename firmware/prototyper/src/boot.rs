@@ -28,14 +28,9 @@ pub(crate) fn cold_boot(boot: &BootInfo) -> Result<ColdbootHandoff> {
     driver::core_devices::init(&fdt, &mut handoff)?;
     let reset = driver::reset::init(&fdt)?;
     let vendor = board.init(&fdt, &mut handoff)?;
-    let rpmi = match driver::rpmi::init(&fdt, &mut handoff) {
-        Ok(bus) => bus,
-        Err(error) => {
-            warn!("RPMI: initialization failed: {:?}", error);
-            None
-        }
-    };
-    let cppc = driver::cppc::init(&fdt, &mut handoff, rpmi);
+    let rpmi = driver::rpmi::init(&fdt, &mut handoff, board)?;
+    let mut reported = boot.reported_resources(&mut handoff);
+    let cppc = driver::cppc::init(&fdt, &mut reported, rpmi);
     sbi::init(&fdt, reset, vendor, cppc)?;
 
     log_handoff_summary(boot);

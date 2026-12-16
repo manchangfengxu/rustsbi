@@ -19,7 +19,7 @@ use runtime::{
     memory::{MmioRegion, PhysAddr, PhysAddrRange, RegRange},
 };
 
-use super::{Board, VendorDevices};
+use super::{Board, RpmiControllerPolicy, RpmiFastChannelNotification, VendorDevices};
 use crate::driver::core_devices::{self, AiaTopology, ImsicLayout};
 
 const MODEL: &str = "riscv-virtio,qemu";
@@ -63,6 +63,17 @@ impl Board for QemuVirt {
             handoff.deny_pmp(range);
         }
         Ok(None)
+    }
+
+    fn rpmi_controller_policy(
+        &self,
+        _node: runtime::boot::FdtNode<'_, '_>,
+    ) -> Result<RpmiControllerPolicy> {
+        Ok(RpmiControllerPolicy {
+            m_mode: true,
+            fast_channel_notification: RpmiFastChannelNotification::TransportDoorbell,
+            reported_resource_deny_alignment: 4,
+        })
     }
 }
 

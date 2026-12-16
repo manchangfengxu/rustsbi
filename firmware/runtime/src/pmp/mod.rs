@@ -47,6 +47,27 @@ pub(crate) struct PmpLayout {
 static PMP_LAYOUT: Once<PmpLayout> = Once::new();
 
 impl PmpLayout {
+    /// Expands a range to the enclosing platform-approved deny alignment.
+    pub(crate) fn cover_deny_range(
+        range: PhysAddrRange,
+        alignment: usize,
+    ) -> Result<PhysAddrRange> {
+        if alignment < 4 || !alignment.is_power_of_two() {
+            return Err(Error::InvalidParam);
+        }
+        let start = range
+            .start()
+            .checked_align_down(alignment)
+            .ok_or(Error::InvalidAddress)?;
+        let end = range
+            .end()
+            .as_usize()
+            .checked_add(alignment - 1)
+            .ok_or(Error::InvalidAddress)?
+            & !(alignment - 1);
+        PhysAddrRange::new(start, PhysAddr::new(end))
+    }
+
     /// Validates firmware bounds, optional alias mirror, and S/U-mode deny ranges,
     /// returning the immutable [`PmpLayout`] plus native denied ranges for
     /// [`SupervisorMap`](crate::memory::SupervisorMap) exclusion.

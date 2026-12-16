@@ -1,6 +1,6 @@
 //! RPMI CPPC service-group client and fast-channel backend.
 
-use alloc::{boxed::Box, sync::Arc, vec};
+use alloc::vec;
 use rpmi::{
     cppc::{
         self,
@@ -10,21 +10,23 @@ use rpmi::{
 };
 use runtime::{
     Error, Result,
-    boot::DeviceTreeView,
-    hart::HartId,
+    boot::{DeviceTreeView, ReportedResources},
+    hart::{HartId, PerHart},
     memory::{MmioRegion, PhysAddr, PhysAddrRange, Shmem, io_barrier},
 };
 use sbi_spec::cppc::register;
 
 use super::CppcBackend;
-use crate::driver::rpmi::{RpmiBus, version_major};
+use crate::{
+    board::RpmiFastChannelNotification,
+    driver::rpmi::{RpmiBus, RpmiGroup, version_major},
+};
 
 const CPPC_COMPATIBLE: &str = "riscv,rpmi-cppc";
-const PMP_GRANULARITY: usize = 4;
 
 pub(super) struct RpmiCppc {
-    bus: Arc<RpmiBus>,
-    harts: Box<[Option<ManagedHart>]>,
+    group: RpmiGroup,
+    harts: PerHart<Option<ManagedHart>>,
     fast: Option<FastChannel>,
 }
 
@@ -41,7 +43,8 @@ struct FastChannel {
 }
 
 enum FastChannelNotify {
-    Rpmi(Arc<RpmiBus>),
+    None,
+    Transport,
     Doorbell {
         registers: MmioRegion,
         value: DoorbellValue,
@@ -98,9 +101,6 @@ impl FastChannelConfig {
                 return Err(Error::InvalidAddress);
             }
             let range = PhysAddrRange::from_start_len(PhysAddr::try_from(address)?, value.width())?;
-            // Narrow doorbells are denied at 4-byte PMP granularity, trusting the
-            // platform not to place S/U-mode registers in the same word.
-            enclosing_pmp_word(range)?;
             Some(FastChannelDoorbell { range, value })
         } else {
             None
@@ -135,9 +135,10 @@ impl DoorbellValue {
 }
 
 impl FastChannelNotify {
-    fn notify(&self) -> Result<()> {
+    fn notify(&self, group: &RpmiGroup) -> Result<()> {
         match self {
-            Self::Rpmi(bus) => bus.notify(),
+            Self::None => Ok(()),
+            Self::Transport => group.notify(),
             Self::Doorbell { registers, value } => match value {
                 DoorbellValue::U8(value) => registers.write(0, *value),
                 DoorbellValue::U16(value) => registers.write(0, value.to_le()),
@@ -149,63 +150,37 @@ impl FastChannelNotify {
 
 impl RpmiCppc {
     /// Discovers RPMI CPPC support and initializes its optional fast-channel.
-    pub(super) fn init(fdt: &DeviceTreeView<'_>, bus: Arc<RpmiBus>) -> Result<Option<Self>> {
-        if bus
-            .find_service_node(fdt, CPPC_COMPATIBLE, cppc::SERVICE_GROUP_ID)?
-            .is_none()
-        {
-            return Ok(None);
-        }
-        let Some(version) = bus.probe_group(cppc::SERVICE_GROUP_ID)? else {
+    pub(super) fn init(
+        fdt: &DeviceTreeView<'_>,
+        resources: &mut ReportedResources<'_>,
+        bus: alloc::sync::Arc<RpmiBus>,
+    ) -> Result<Option<Self>> {
+        let Some(group) = bus.bind_group(fdt, CPPC_COMPATIBLE, cppc::SERVICE_GROUP_ID)? else {
             return Ok(None);
         };
-        if version_major(version) != service_group::STANDARD_VERSION_MAJOR {
+        if version_major(group.version()) != service_group::STANDARD_VERSION_MAJOR {
             return Err(Error::NotSupported);
         }
-        let mut harts = Self::discover_harts(&bus)?;
-        let fast = match Self::discover_fast_channel(&bus, &mut harts) {
-            Ok(fast) => fast,
-            Err(error) => {
-                warn!(
-                    "CPPC: fast-channel unavailable, using RPMI requests: {:?}",
-                    error
-                );
-                None
-            }
-        };
+        let mut harts = PerHart::new(|_| None);
+        Self::discover_harts(&group, &mut harts)?;
+        let fast = Self::discover_fast_channel(&group, &mut harts, resources)?;
         info!(
             "CPPC: RPMI backend initialized for {} harts (fast-channel: {})",
-            harts.iter().flatten().count(),
+            HartId::all()
+                .filter(|hart| harts.get(*hart).is_some())
+                .count(),
             fast.is_some()
         );
-        Ok(Some(Self { bus, harts, fast }))
-    }
-
-    /// Returns the PMP-aligned private ranges acquired by this backend.
-    pub(super) fn private_ranges(&self) -> impl Iterator<Item = PhysAddrRange> {
-        let ranges = match &self.fast {
-            Some(fast) => {
-                let doorbell = match &fast.notify {
-                    FastChannelNotify::Doorbell { registers, .. } => Some(
-                        enclosing_pmp_word(registers.range())
-                            .expect("doorbell PMP word validated during parse"),
-                    ),
-                    FastChannelNotify::Rpmi(_) => None,
-                };
-                [Some(fast.window.range()), doorbell]
-            }
-            None => [None, None],
-        };
-        ranges.into_iter().flatten()
+        Ok(Some(Self { group, harts, fast }))
     }
 
     fn target(&self, hart: HartId) -> Result<&ManagedHart> {
-        self.harts[hart.index()].as_ref().ok_or(Error::NotSupported)
+        self.harts.get(hart).as_ref().ok_or(Error::NotSupported)
     }
 
-    fn probe_register(bus: &RpmiBus, hart_id: u32, reg_id: u32) -> Result<Option<u32>> {
+    fn probe_register(group: &RpmiGroup, hart_id: u32, reg_id: u32) -> Result<Option<u32>> {
         let mut reply = [0u32; 2];
-        match Self::cppc(bus, cppc::PROBE_REG, &[reg_id, hart_id], &mut reply) {
+        match Self::cppc(group, cppc::PROBE_REG, &[reg_id, hart_id], &mut reply) {
             Ok([0]) => Ok(None),
             Ok([width]) => Ok(Some(*width)),
             Ok(_) => Err(Error::Io),
@@ -227,13 +202,18 @@ impl CppcBackend for RpmiCppc {
         {
             return Ok(target.fast_widths[slot]);
         }
-        Self::probe_register(&self.bus, target.id, reg_id)
+        Self::probe_register(&self.group, target.id, reg_id)
     }
 
     fn read(&self, hart: HartId, reg_id: u32) -> Result<u64> {
         let target = self.target(hart)?;
         let mut reply = [0u32; 3];
-        match Self::cppc(&self.bus, cppc::READ_REG, &[reg_id, target.id], &mut reply)? {
+        match Self::cppc(
+            &self.group,
+            cppc::READ_REG,
+            &[reg_id, target.id],
+            &mut reply,
+        )? {
             &[lo, hi] => Ok(join_u64(lo, hi)),
             _ => Err(Error::Io),
         }
@@ -251,12 +231,12 @@ impl CppcBackend for RpmiCppc {
             }
             fast.write(target.request_offset, offset, value as u32)?;
             io_barrier();
-            fast.notify.notify()?;
+            fast.notify.notify(&self.group)?;
             return Ok(());
         }
         let mut reply = [0u32; 1];
         match Self::cppc(
-            &self.bus,
+            &self.group,
             cppc::WRITE_REG,
             &[reg_id, target.id, value as u32, (value >> 32) as u32],
             &mut reply,
@@ -296,12 +276,11 @@ impl FastChannel {
 
 impl RpmiCppc {
     // Reads the paginated RPMI hart list and maps each ID to a Runtime hart slot.
-    fn discover_harts(bus: &RpmiBus) -> Result<Box<[Option<ManagedHart>]>> {
-        let mut response = vec![0u32; bus.response_words()];
-        let mut harts: Box<[_]> = HartId::all().map(|_| None).collect();
+    fn discover_harts(group: &RpmiGroup, harts: &mut PerHart<Option<ManagedHart>>) -> Result<()> {
+        let mut response = vec![0u32; group.response_words()];
         let mut start = 0u32;
         loop {
-            let data = Self::cppc(bus, cppc::GET_HART_LIST, &[start], &mut response)?;
+            let data = Self::cppc(group, cppc::GET_HART_LIST, &[start], &mut response)?;
             let page = HartListPage::from_data(data).ok_or(Error::Io)?;
             let returned = u32::try_from(page.ids.len()).map_err(|_| Error::Io)?;
             start = start.checked_add(returned).ok_or(Error::Io)?;
@@ -311,7 +290,7 @@ impl RpmiCppc {
                     Err(Error::InvalidParam) => continue,
                     Err(error) => return Err(error),
                 };
-                harts[hart.index()] = Some(ManagedHart {
+                *harts.get_mut(hart) = Some(ManagedHart {
                     id: raw,
                     request_offset: 0,
                     fast_widths: [None; 2],
@@ -321,36 +300,40 @@ impl RpmiCppc {
                 break;
             }
         }
-        if harts.iter().all(Option::is_none) {
+        if HartId::all().all(|hart| harts.get(hart).is_none()) {
             return Err(Error::NotSupported);
         }
-        Ok(harts)
+        Ok(())
     }
 
     // Queries the RPMI fast-channel layout, caches target register widths, and acquires windows.
     fn discover_fast_channel(
-        bus: &Arc<RpmiBus>,
-        harts: &mut [Option<ManagedHart>],
+        group: &RpmiGroup,
+        harts: &mut PerHart<Option<ManagedHart>>,
+        resources: &mut ReportedResources<'_>,
     ) -> Result<Option<FastChannel>> {
         let mut region_reply = [0u32; 9];
-        let data = match Self::cppc(bus, cppc::GET_FAST_CHANNEL_REGION, &[], &mut region_reply) {
+        let data = match Self::cppc(group, cppc::GET_FAST_CHANNEL_REGION, &[], &mut region_reply) {
             Ok(data) => data,
             Err(Error::NotSupported) => return Ok(None),
             Err(error) => return Err(error),
         };
         let config = FastChannelConfig::parse(data)?;
-        Self::bind_fast_channel_harts(bus, harts, config.mode, config.region.size())?;
+        Self::bind_fast_channel_harts(group, harts, config.mode, config.region.size())?;
 
-        // Acquire the optional doorbell before shared memory so a doorbell failure
-        // leaves no claimed shared-memory region behind on fallback.
         let notify = match config.doorbell {
             Some(doorbell) => FastChannelNotify::Doorbell {
-                registers: MmioRegion::acquire_reported(doorbell.range)?,
+                registers: resources
+                    .acquire_mmio(doorbell.range, group.reported_resource_deny_alignment())?,
                 value: doorbell.value,
             },
-            None => FastChannelNotify::Rpmi(bus.clone()),
+            None => match group.fast_channel_notification() {
+                RpmiFastChannelNotification::None => FastChannelNotify::None,
+                RpmiFastChannelNotification::TransportDoorbell => FastChannelNotify::Transport,
+            },
         };
-        let window = Shmem::acquire(config.region)?;
+        let window =
+            resources.acquire_shmem(config.region, group.reported_resource_deny_alignment())?;
         Ok(Some(FastChannel {
             window,
             notify,
@@ -359,15 +342,18 @@ impl RpmiCppc {
     }
 
     fn bind_fast_channel_harts(
-        bus: &RpmiBus,
-        harts: &mut [Option<ManagedHart>],
+        group: &RpmiGroup,
+        harts: &mut PerHart<Option<ManagedHart>>,
         mode: FastChannelMode,
         region_size: usize,
     ) -> Result<()> {
         let mut offset_reply = [0u32; 5];
-        for target in harts.iter_mut().flatten() {
+        for hart in HartId::all() {
+            let Some(target) = harts.get_mut(hart).as_mut() else {
+                continue;
+            };
             let fields = Self::cppc(
-                bus,
+                group,
                 cppc::GET_FAST_CHANNEL_OFFSET,
                 &[target.id],
                 &mut offset_reply,
@@ -386,12 +372,12 @@ impl RpmiCppc {
             target.request_offset = offset;
             target.fast_widths = match mode {
                 FastChannelMode::Normal => [
-                    Self::probe_register(bus, target.id, register::DESIRED_PERFORMANCE)?,
+                    Self::probe_register(group, target.id, register::DESIRED_PERFORMANCE)?,
                     None,
                 ],
                 FastChannelMode::Autonomous => [
-                    Self::probe_register(bus, target.id, register::MIN_PERFORMANCE)?,
-                    Self::probe_register(bus, target.id, register::MAX_PERFORMANCE)?,
+                    Self::probe_register(group, target.id, register::MIN_PERFORMANCE)?,
+                    Self::probe_register(group, target.id, register::MAX_PERFORMANCE)?,
                 ],
             };
         }
@@ -399,12 +385,12 @@ impl RpmiCppc {
     }
 
     fn cppc<'a>(
-        bus: &RpmiBus,
+        group: &RpmiGroup,
         service: u8,
         request: &[u32],
         response: &'a mut [u32],
     ) -> Result<&'a [u32]> {
-        bus.exchange_data(cppc::SERVICE_GROUP_ID, service, request, response)
+        group.exchange_data(service, request, response)
     }
 }
 
@@ -430,16 +416,4 @@ impl<'a> HartListPage<'a> {
 
 fn join_u64(low: u32, high: u32) -> u64 {
     u64::from(low) | (u64::from(high) << 32)
-}
-
-fn enclosing_pmp_word(range: PhysAddrRange) -> Result<PhysAddrRange> {
-    let start = range
-        .start()
-        .checked_align_down(PMP_GRANULARITY)
-        .ok_or(Error::InvalidAddress)?;
-    let word = PhysAddrRange::from_start_len(start, PMP_GRANULARITY)?;
-    if !word.contains(range) {
-        return Err(Error::InvalidAddress);
-    }
-    Ok(word)
 }

@@ -74,6 +74,9 @@ All notable changes to this project will be documented in this file. See [conven
 - Add SpacemiT K1 SoC platform support for RustSBI Prototyper, including OrangePi RV2 board configuration.
 
 ### Modified
+- Bind RPMI transports and service groups independently by device-tree phandle, and retain M-mode resource handoff protection when a controller's Base group is unavailable.
+- Acquire RPMI-reported dynamic resources through a coldboot-scoped Runtime capability; make fast-channel notification and protection coverage explicit platform policy.
+- Require advertised CPPC fast-channels to initialize successfully before publishing the backend, and use Runtime's `PerHart` topology for RPMI hart mappings.
 - Avoid heap allocation for single DBTR installs and specialize shared-memory writes by supervisor word width.
 - Write `stimecmp` without a local IRQ guard on RV64 and reject unrelated illegal CSR instructions before TIME decoding.
 - Map the contiguous hart ID prefix directly to per-hart storage indices.

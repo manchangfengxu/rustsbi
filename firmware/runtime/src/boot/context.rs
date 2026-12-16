@@ -9,7 +9,9 @@ use crate::{
     device_tree::BootDeviceTree,
     hart::{self, IsaExtensions},
     irq::DisabledLocalIrqGuard,
-    memory::{LinkedImage, PhysAddr, PhysAddrRange, PhysicalMemoryMap},
+    memory::{
+        LinkedImage, MmioRegion, PhysAddr, PhysAddrRange, PhysicalMemoryMap, ResourceMap, Shmem,
+    },
     pmp::PmpLayout,
 };
 
@@ -122,6 +124,14 @@ impl BootInfo {
         self.next_stage
     }
 
+    /// Opens the coldboot-only capability for acquiring trusted platform-reported resources.
+    pub fn reported_resources<'a>(
+        &self,
+        handoff: &'a mut ColdbootHandoff,
+    ) -> ReportedResources<'a> {
+        ReportedResources { handoff }
+    }
+
     /// Finalizes coldboot isolation and next-stage handoff from `handoff`.
     pub(super) fn finalize(
         self,
@@ -167,5 +177,39 @@ impl BootInfo {
             )?;
         }
         Ok(())
+    }
+}
+
+/// Coldboot capability for resources reported by trusted platform firmware.
+///
+/// This capability enforces Runtime resource allocation and next-stage PMP coverage. It does not
+/// authenticate the platform report or device identity.
+pub struct ReportedResources<'a> {
+    handoff: &'a mut ColdbootHandoff,
+}
+
+impl ReportedResources<'_> {
+    /// Acquires a reported MMIO window and adds its PMP coverage to the next-stage handoff.
+    ///
+    /// `deny_alignment` is the platform-approved alignment for covering the reported window.
+    pub fn acquire_mmio(
+        &mut self,
+        range: PhysAddrRange,
+        deny_alignment: usize,
+    ) -> Result<MmioRegion> {
+        let pmp_range = PmpLayout::cover_deny_range(range, deny_alignment)?;
+        let region = ResourceMap::acquire_mmio(range)?;
+        self.handoff.deny_pmp(pmp_range);
+        Ok(region)
+    }
+
+    /// Acquires reported shared memory and adds its PMP coverage to the next-stage handoff.
+    ///
+    /// `deny_alignment` is the platform-approved alignment for covering the reported region.
+    pub fn acquire_shmem(&mut self, range: PhysAddrRange, deny_alignment: usize) -> Result<Shmem> {
+        let pmp_range = PmpLayout::cover_deny_range(range, deny_alignment)?;
+        let shared = ResourceMap::acquire_shmem(range)?;
+        self.handoff.deny_pmp(pmp_range);
+        Ok(shared)
     }
 }

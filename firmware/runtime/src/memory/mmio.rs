@@ -68,16 +68,6 @@ impl MmioRegion {
         ResourceMap::acquire_mmio(range.as_range())
     }
 
-    /// Acquires a non-overlapping MMIO window from a platform-reported range during coldboot.
-    ///
-    /// Used for device windows reported dynamically by trusted platform firmware
-    /// (such as an RPMI doorbell). Runtime enforces exclusion from RAM, firmware,
-    /// reservations, mapped ROM, boot buffers, and already-acquired windows, but
-    /// does not authenticate device identity.
-    pub fn acquire_reported(range: PhysAddrRange) -> Result<Self> {
-        ResourceMap::acquire_mmio(range)
-    }
-
     /// Returns the physical-address range covered by this MMIO window.
     #[inline]
     pub const fn range(&self) -> PhysAddrRange {

@@ -10,7 +10,7 @@ mod spacemit_k3;
 use alloc::boxed::Box;
 use runtime::{
     Error, Result,
-    boot::{ColdbootHandoff, DeviceTreeView},
+    boot::{ColdbootHandoff, DeviceTreeView, FdtNode},
     soc::{
         Soc,
         allwinner::{AllwinnerV821Soc, AllwinnerV861Soc},
@@ -35,6 +35,37 @@ pub(crate) enum VendorDevices {
     AllwinnerV821(allwinner_v821::Devices),
 }
 
+/// Notification behavior for service fast-channels on one RPMI controller.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum RpmiFastChannelNotification {
+    /// Fast-channel updates do not ring a doorbell.
+    #[default]
+    None,
+    /// Fast-channel updates reuse the RPMI transport's request doorbell.
+    TransportDoorbell,
+}
+
+/// Platform policy for a firmware-discovered RPMI controller.
+#[derive(Clone, Copy)]
+pub(crate) struct RpmiControllerPolicy {
+    /// Whether the controller belongs to the M-mode endpoint managed by RustSBI.
+    pub(crate) m_mode: bool,
+    /// How service fast-channels notify the controller when they have no dedicated doorbell.
+    pub(crate) fast_channel_notification: RpmiFastChannelNotification,
+    /// Platform-approved alignment for S/U-mode protection of reported RPMI resources.
+    pub(crate) reported_resource_deny_alignment: usize,
+}
+
+impl Default for RpmiControllerPolicy {
+    fn default() -> Self {
+        Self {
+            m_mode: true,
+            fast_channel_notification: RpmiFastChannelNotification::None,
+            reported_resource_deny_alignment: 4,
+        }
+    }
+}
+
 /// Board-specific startup operations performed across coldboot and warmboot.
 pub(crate) trait Board: Send + Sync {
     /// Runs before core devices on coldboot and on every warmboot hart.
@@ -49,6 +80,11 @@ pub(crate) trait Board: Send + Sync {
         _handoff: &mut ColdbootHandoff,
     ) -> Result<Option<VendorDevices>> {
         Ok(None)
+    }
+
+    /// Returns the privilege ownership and notification policy for an RPMI controller node.
+    fn rpmi_controller_policy(&self, _node: FdtNode<'_, '_>) -> Result<RpmiControllerPolicy> {
+        Ok(RpmiControllerPolicy::default())
     }
 }
 

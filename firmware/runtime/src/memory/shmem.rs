@@ -2,7 +2,7 @@
 
 use core::mem::{align_of, size_of};
 
-use super::{PhysAddr, PhysAddrRange, ResourceMap};
+use super::{PhysAddr, PhysAddrRange, RegRange, ResourceMap};
 use crate::{Error, Result};
 
 /// A bounded capability for shared memory reported by the trusted platform.
@@ -31,8 +31,8 @@ impl Shmem {
     /// non-RAM space or enabled `/reserved-memory` `no-map` regions outside
     /// firmware, mapped ROM, and boot buffers. Accessibility, peer coherence,
     /// and any S/U-mode PMP denial rely on the caller and trusted platform.
-    pub fn acquire(range: PhysAddrRange) -> Result<Self> {
-        ResourceMap::acquire_shmem(range)
+    pub fn acquire(range: RegRange) -> Result<Self> {
+        ResourceMap::acquire_shmem(range.as_range())
     }
 
     /// Returns the physical range covered by this capability.
